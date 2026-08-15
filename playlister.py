@@ -86,6 +86,10 @@ SCREEN_WIDTH = 60
 
 DATABASE_FILE = "playlists.json"
 
+REPEAT_OFF = "off"
+REPEAT_PLAYLIST = "playlist"
+REPEAT_TRACK = "track"
+
 
 # ============================================================
 # TERMINAL
@@ -3764,6 +3768,13 @@ class PlayerState:
 
         self.shuffle_position = 0
 
+        # Tracks that have actually been played in the current
+        # shuffle session. The current track is included.
+        # Previous uses this history instead of guessing from the
+        # normal track numbering.
+        self.shuffle_history = []
+        self.shuffle_history_position = 0
+
         self.paused = False
 
         self.duration = None
@@ -3825,10 +3836,46 @@ class PlayerState:
         return elapsed
 
     # --------------------------------------------------------
+    # RECORD SHUFFLE HISTORY
+    # --------------------------------------------------------
+
+    def record_shuffle_history(self):
+
+        if not self.shuffle:
+            return
+
+        # If the user went backwards and then starts another track,
+        # discard the abandoned future just like normal player history.
+        if (
+            self.shuffle_history
+            and self.shuffle_history_position
+            < len(self.shuffle_history) - 1
+        ):
+
+            self.shuffle_history = (
+                self.shuffle_history[
+                    :self.shuffle_history_position + 1
+                ]
+            )
+
+        if (
+            not self.shuffle_history
+            or self.shuffle_history[-1] != self.current_track
+        ):
+
+            self.shuffle_history.append(
+                self.current_track
+            )
+
+        self.shuffle_history_position = (
+            len(self.shuffle_history) - 1
+        )
+
+    # --------------------------------------------------------
     # PLAY CURRENT
     # --------------------------------------------------------
 
-    def play_current(self):
+    def play_current(self, record_history=True):
 
         path = self.current_path()
 
@@ -3864,6 +3911,9 @@ class PlayerState:
         self.paused = False
 
         self.last_render_second = -1
+
+        if record_history:
+            self.record_shuffle_history()
 
         return True, None
 
@@ -3962,13 +4012,52 @@ class PlayerState:
 
             self.build_shuffle_order()
 
+            # Start a fresh history session with the track already
+            # playing. No track is replayed just because shuffle was
+            # enabled.
+            self.shuffle_history = [
+                self.current_track
+            ]
+
+            self.shuffle_history_position = 0
+
         else:
 
             self.shuffle_order = []
 
             self.shuffle_position = 0
 
+            self.shuffle_history = []
+
+            self.shuffle_history_position = 0
+
         return self.shuffle
+
+    # --------------------------------------------------------
+    # REPEAT
+    # --------------------------------------------------------
+
+    def toggle_repeat(self):
+
+        modes = (
+            REPEAT_OFF,
+            REPEAT_PLAYLIST,
+            REPEAT_TRACK
+        )
+
+        current_index = modes.index(
+            self.repeat_mode
+        )
+
+        self.repeat_mode = modes[
+            (current_index + 1) % len(modes)
+        ]
+
+        return self.repeat_mode
+
+    def repeat_current_track(self):
+
+        return self.play_current()
 
     # --------------------------------------------------------
     # NEXT
@@ -3980,15 +4069,15 @@ class PlayerState:
 
             self.shuffle_position += 1
 
-            # Preserve the current behavior of looping forever,
-            # but loop through the generated shuffle order rather
-            # than choosing random tracks with possible repeats.
             if (
                 self.shuffle_position
                 >= len(self.shuffle_order)
             ):
 
-                self.shuffle_position = 0
+                if self.repeat_mode == REPEAT_PLAYLIST:
+                    self.shuffle_position = 0
+                else:
+                    return False, "END_OF_PLAYLIST"
 
             self.current_track = (
                 self.shuffle_order[
@@ -4005,7 +4094,10 @@ class PlayerState:
                 >= len(self.tracks)
             ):
 
-                self.current_track = 0
+                if self.repeat_mode == REPEAT_PLAYLIST:
+                    self.current_track = 0
+                else:
+                    return False, "END_OF_PLAYLIST"
 
         return self.play_current()
 
@@ -4014,6 +4106,29 @@ class PlayerState:
     # --------------------------------------------------------
 
     def previous_track(self):
+
+        if self.shuffle and self.shuffle_history:
+
+            if self.shuffle_history_position > 0:
+
+                self.shuffle_history_position -= 1
+
+                self.current_track = (
+                    self.shuffle_history[
+                        self.shuffle_history_position
+                    ]
+                )
+
+                return self.play_current(
+                    record_history=False
+                )
+
+            # Already at the beginning of shuffle history. Restart
+            # the current track rather than inventing another history
+            # entry or jumping to a numbered predecessor.
+            return self.play_current(
+                record_history=False
+            )
 
         self.current_track -= 1
 
@@ -4093,6 +4208,16 @@ def render_player(
             else "Shuffle: OFF"
         ),
 
+        (
+            "Repeat: OFF"
+            if player.repeat_mode == REPEAT_OFF
+            else (
+                "Repeat: PLAYLIST"
+                if player.repeat_mode == REPEAT_PLAYLIST
+                else "Repeat: TRACK"
+            )
+        ),
+
         "",
 
         make_ticker(
@@ -4110,6 +4235,8 @@ def render_player(
         "[B] Previous track",
 
         "[S] Toggle shuffle",
+
+        "[R] Toggle repeat",
 
         "[L] Track list",
 
@@ -4250,11 +4377,24 @@ def play_album(
                 and not pygame.mixer.music.get_busy()
             ):
 
-                success, error = (
-                    player.next_track()
-                )
+                if player.repeat_mode == REPEAT_TRACK:
+
+                    success, error = (
+                        player.repeat_current_track()
+                    )
+
+                else:
+
+                    success, error = (
+                        player.next_track()
+                    )
 
                 if not success:
+
+                    if error == "END_OF_PLAYLIST":
+
+                        running = False
+                        continue
 
                     _, filename = tracks[
                         player.current_track
@@ -4364,6 +4504,19 @@ def play_album(
                 elif key == "s":
 
                     player.toggle_shuffle()
+
+                    render_player(
+                        player,
+                        force=True
+                    )
+
+                # --------------------------------------------
+                # REPEAT
+                # --------------------------------------------
+
+                elif key == "r":
+
+                    player.toggle_repeat()
 
                     render_player(
                         player,
